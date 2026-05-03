@@ -26,6 +26,20 @@ from services.error_recovery import (
     CircuitBreaker, CircuitBreakerConfig, RetryConfig, with_retry
 )
 
+from services.adaptive_calibration import (
+    AdaptiveCalibrator, PIDConfig, CalibrationState,
+    PIDController
+)
+from services.network_resilience import (
+    NetworkMonitor, NetworkState, NetworkResilientOperation,
+    OperationState, ResilientExposureManager, OperationCheckpoint
+)
+from services.notification_system import (
+    NotificationManager, NotificationType, NotificationChannel,
+    RetryPolicy, retry_with_notification, get_notification_manager,
+    info, success, warning, error, critical
+)
+
 app = Flask(__name__)
 CORS(app)
 
@@ -40,6 +54,22 @@ advanced_exposure = AdvancedImageProcessor(CAMERA_CONFIG)
 system_monitor = SystemMonitor(MONITOR_CONFIG)
 error_recovery = ErrorRecoveryManager()
 
+adaptive_calibrator = AdaptiveCalibrator(
+    location=OBSERVATORY_CONFIG,
+    pid_config=PIDConfig(
+        kp=0.5,
+        ki=0.1,
+        kd=0.05
+    )
+)
+
+network_monitor = NetworkMonitor(
+    check_interval=2.0,
+    ping_target='8.8.8.8'
+)
+
+notification_manager = get_notification_manager()
+
 is_tracking = False
 current_target = None
 current_filter = CAMERA_CONFIG["default_filter"]
@@ -48,13 +78,34 @@ current_exposure = CAMERA_CONFIG["default_exposure"]
 def on_alert_callback(alert):
     print(f"[{alert.severity.value.upper()}] {alert.component}: {alert.message}")
 
+def on_network_state_change(old_state: NetworkState, new_state: NetworkState):
+    if old_state == NetworkState.CONNECTED and new_state == NetworkState.DISCONNECTED:
+        warning(
+            "Network Disconnected",
+            "Network connection lost. Operations will pause and checkpoint will be saved.",
+            metadata={'old_state': old_state.value, 'new_state': new_state.value}
+        )
+        if advanced_exposure.get_status().get('state') == ExposureState.EXPOSING:
+            advanced_exposure.pause_exposure()
+    elif old_state == NetworkState.DISCONNECTED and new_state == NetworkState.CONNECTED:
+        success(
+            "Network Restored",
+            "Network connection restored. Operations will resume automatically.",
+            metadata={'old_state': old_state.value, 'new_state': new_state.value}
+        )
+        if advanced_exposure.get_status().get('state') == ExposureState.PAUSED:
+            advanced_exposure.resume_exposure()
+
 system_monitor.add_callback(MonitorCallback(
     name='print_alerts',
     callback=on_alert_callback,
     severity=AlertSeverity.WARNING
 ))
 
+network_monitor.add_state_callback(on_network_state_change)
+
 system_monitor.start()
+network_monitor.start()
 
 @app.route('/api/status', methods=['GET'])
 def get_status():
@@ -63,6 +114,12 @@ def get_status():
     ra, dec = telescope.get_current_position()
     
     exposure_status = advanced_exposure.get_status()
+    
+    network_status = network_monitor.get_status()
+    
+    calibration_status = adaptive_calibrator.get_status_dict()
+    
+    notification_status = notification_manager.get_status()
     
     return jsonify({
         'telescope_position': {'ra': ra, 'dec': dec},
@@ -73,6 +130,9 @@ def get_status():
         'current_exposure': current_exposure,
         'available_filters': CAMERA_CONFIG["available_filters"],
         'exposure_sequence': exposure_status.get('sequence'),
+        'network_status': network_status,
+        'calibration_status': calibration_status,
+        'notification_status': notification_status,
         'timestamp': datetime.now().isoformat()
     })
 
@@ -93,6 +153,13 @@ def get_celestial_objects():
     return jsonify({'objects': objects})
 
 @app.route('/api/slew', methods=['POST'])
+@retry_with_notification(
+    max_attempts=3,
+    initial_delay=1.0,
+    backoff_multiplier=2.0,
+    notification_manager=notification_manager,
+    operation_name='Telescope Slew'
+)
 def slew_to_target():
     global current_target
     
@@ -117,6 +184,10 @@ def slew_to_target():
     
     try:
         corrected_ra, corrected_dec = high_precision_astro.apply_pointing_model_correction(ra, dec)
+        adaptive_correction = adaptive_calibrator.get_predicted_correction(ra, dec)
+        if adaptive_correction:
+            corrected_ra += adaptive_correction.get('ra_correction_arcsec', 0) / 3600.0
+            corrected_dec += adaptive_correction.get('dec_correction_arcsec', 0) / 3600.0
     except:
         corrected_ra, corrected_dec = ra, dec
     
@@ -137,6 +208,12 @@ def slew_to_target():
         'dec_position': corrected_dec,
         'is_slewing': True,
     })
+    
+    info(
+        "Telescope Slewing",
+        f"Slewing to {current_target['name']} (RA: {ra:.4f}h, Dec: {dec:.4f}°)",
+        metadata={'target': current_target, 'corrected_ra': corrected_ra, 'corrected_dec': corrected_dec}
+    )
     
     return jsonify({
         'message': 'Slewing to target',
@@ -165,6 +242,9 @@ def tracking_control():
                 'tracking_rate_ra': tracking_rates.get('ra_rate_arcsec_per_sec'),
                 'tracking_rate_dec': tracking_rates.get('dec_rate_arcsec_per_sec'),
             })
+            
+            adaptive_calibrator.start_tracking(current_target['ra'], current_target['dec'])
+            
         except Exception as e:
             error_recovery.record_error(
                 message=f'Tracking rate calculation error: {e}',
@@ -174,6 +254,12 @@ def tracking_control():
         
         tracking_system.start_tracking(current_target['ra'], current_target['dec'])
         is_tracking = True
+        
+        info(
+            "Tracking Started",
+            f"Started tracking {current_target['name']} with adaptive calibration",
+            metadata={'target': current_target}
+        )
         
         return jsonify({
             'message': 'Tracking started',
@@ -187,9 +273,17 @@ def tracking_control():
         tracking_system.stop_tracking()
         is_tracking = False
         
+        adaptive_calibrator.stop_tracking()
+        
         system_monitor.update_component('telescope_mount', {
             'is_tracking': False,
         })
+        
+        info(
+            "Tracking Stopped",
+            "Tracking and adaptive calibration stopped",
+            metadata={}
+        )
         
         return jsonify({
             'message': 'Tracking stopped'
@@ -219,6 +313,12 @@ def filter_control():
         system_monitor.update_component('filter_wheel', {
             'current_filter': new_filter,
         })
+        
+        info(
+            "Filter Changed",
+            f"Filter wheel moved to {new_filter}",
+            metadata={'new_filter': new_filter}
+        )
         
         return jsonify({
             'message': f'Filter changed to {new_filter}',
@@ -253,6 +353,13 @@ def exposure_control():
         })
 
 @app.route('/api/capture', methods=['POST'])
+@retry_with_notification(
+    max_attempts=3,
+    initial_delay=2.0,
+    backoff_multiplier=2.0,
+    notification_manager=notification_manager,
+    operation_name='Image Capture'
+)
 def capture_image():
     global current_filter, current_exposure, current_target
     
@@ -285,6 +392,12 @@ def capture_image():
         
         system_monitor.update_component('camera', {'is_capturing': False})
         
+        success(
+            "Image Captured",
+            f"Successfully captured {current_exposure}s exposure with {current_filter} filter",
+            metadata={'record_id': record_id, 'exposure': current_exposure, 'filter': current_filter}
+        )
+        
         return jsonify({
             'message': 'Image captured and processed successfully',
             'record_id': record_id,
@@ -303,7 +416,13 @@ def capture_image():
             exception=e
         )
         
-        return jsonify({'error': str(e)}), 500
+        error(
+            "Image Capture Failed",
+            f"Failed to capture image: {str(e)}",
+            metadata={'error': str(e)}
+        )
+        
+        raise e
 
 @app.route('/api/observations', methods=['GET'])
 def get_observations():
@@ -324,6 +443,12 @@ def delete_observation(record_id):
         return jsonify({'error': 'Observation not found'}), 404
     
     observation_logger.delete_observation(record_id)
+    
+    info(
+        "Observation Deleted",
+        f"Deleted observation record #{record_id}",
+        metadata={'record_id': record_id}
+    )
     
     return jsonify({'message': 'Observation deleted successfully'})
 
@@ -413,6 +538,13 @@ def high_precision_calculate():
         return jsonify({'error': str(e)}), 500
 
 @app.route('/api/exposure_sequence/start', methods=['POST'])
+@retry_with_notification(
+    max_attempts=3,
+    initial_delay=2.0,
+    backoff_multiplier=2.0,
+    notification_manager=notification_manager,
+    operation_name='Exposure Sequence'
+)
 def start_exposure_sequence():
     global current_filter, current_target
     
@@ -443,13 +575,24 @@ def start_exposure_sequence():
             'frame_exposure': frame_exposure,
         })
         
+        info(
+            "Exposure Sequence Started",
+            f"Started {total_exposure}s exposure sequence (frame: {frame_exposure}s) with {filter_name} filter",
+            metadata={'sequence_id': sequence_id, 'total_exposure': total_exposure, 'frame_exposure': frame_exposure}
+        )
+        
         return jsonify({
             'message': 'Exposure sequence started',
             'sequence_id': sequence_id
         })
         
     except Exception as e:
-        return jsonify({'error': str(e)}), 500
+        error(
+            "Exposure Sequence Failed",
+            f"Failed to start exposure sequence: {str(e)}",
+            metadata={'error': str(e)}
+        )
+        raise e
 
 @app.route('/api/exposure_sequence/status', methods=['GET'])
 def get_exposure_sequence_status():
@@ -460,6 +603,11 @@ def get_exposure_sequence_status():
 def pause_exposure_sequence():
     result = advanced_exposure.pause_exposure()
     if result:
+        warning(
+            "Exposure Paused",
+            "Exposure sequence paused manually. Checkpoint saved.",
+            metadata={}
+        )
         return jsonify({'message': 'Exposure sequence paused'})
     return jsonify({'error': 'No exposure sequence active'}), 400
 
@@ -467,6 +615,11 @@ def pause_exposure_sequence():
 def resume_exposure_sequence():
     result = advanced_exposure.resume_exposure()
     if result:
+        info(
+            "Exposure Resumed",
+            "Exposure sequence resumed from checkpoint",
+            metadata={}
+        )
         return jsonify({'message': 'Exposure sequence resumed'})
     return jsonify({'error': 'No paused exposure sequence'}), 400
 
@@ -474,6 +627,13 @@ def resume_exposure_sequence():
 def abort_exposure_sequence():
     result = advanced_exposure.abort_exposure()
     system_monitor.update_component('camera', {'is_capturing': False})
+    
+    warning(
+        "Exposure Aborted",
+        "Exposure sequence aborted by user",
+        metadata={}
+    )
+    
     return jsonify({'message': 'Exposure sequence aborted'})
 
 @app.route('/api/exposure_sequence/checkpoints', methods=['GET'])
@@ -485,6 +645,11 @@ def get_checkpoints():
 def resume_from_checkpoint(sequence_id):
     result = advanced_exposure.resume_from_checkpoint(sequence_id)
     if result:
+        success(
+            "Checkpoint Restored",
+            f"Resumed from checkpoint: {sequence_id}",
+            metadata={'sequence_id': sequence_id}
+        )
         return jsonify({'message': f'Resumed from checkpoint: {sequence_id}'})
     return jsonify({'error': 'Checkpoint not found or cannot resume'}), 400
 
@@ -602,6 +767,12 @@ def pointing_model():
         coefficients = data.get('coefficients', {})
         high_precision_astro.set_pointing_model(coefficients)
         
+        info(
+            "Pointing Model Updated",
+            "Pointing model coefficients updated by user",
+            metadata={'coefficients': coefficients}
+        )
+        
         return jsonify({'message': 'Pointing model updated'})
 
 @app.route('/api/pointing/statistics', methods=['GET'])
@@ -630,16 +801,250 @@ def record_pointing_error():
     
     return jsonify({'message': 'Pointing error recorded'})
 
+@app.route('/api/adaptive_calibration/status', methods=['GET'])
+def get_adaptive_calibration_status():
+    status = adaptive_calibrator.get_status_dict()
+    return jsonify(status)
+
+@app.route('/api/adaptive_calibration/feedback', methods=['POST'])
+def update_calibration_feedback():
+    data = request.json
+    if not data:
+        return jsonify({'error': 'No data provided'}), 400
+    
+    actual_ra = data.get('actual_ra')
+    actual_dec = data.get('actual_dec')
+    temperature = data.get('temperature')
+    altitude = data.get('altitude')
+    
+    if actual_ra is None or actual_dec is None:
+        return jsonify({'error': 'actual_ra and actual_dec are required'}), 400
+    
+    correction = adaptive_calibrator.update_position_feedback(
+        actual_ra=actual_ra,
+        actual_dec=actual_dec,
+        temperature=temperature,
+        altitude=altitude
+    )
+    
+    return jsonify({
+        'message': 'Position feedback received',
+        'correction': correction
+    })
+
+@app.route('/api/adaptive_calibration/pid', methods=['GET', 'POST'])
+def pid_parameters():
+    if request.method == 'GET':
+        pid = adaptive_calibrator._pid_ra
+        return jsonify({
+            'kp': pid._kp,
+            'ki': pid._ki,
+            'kd': pid._kd,
+            'output_limit': pid._output_limit,
+            'integral_limit': pid._integral_limit
+        })
+    
+    elif request.method == 'POST':
+        data = request.json
+        if not data:
+            return jsonify({'error': 'No data provided'}), 400
+        
+        kp = data.get('kp')
+        ki = data.get('ki')
+        kd = data.get('kd')
+        
+        adaptive_calibrator.set_pid_parameters(kp=kp, ki=ki, kd=kd)
+        
+        info(
+            "PID Parameters Updated",
+            f"PID parameters: Kp={kp}, Ki={ki}, Kd={kd}",
+            metadata={'kp': kp, 'ki': ki, 'kd': kd}
+        )
+        
+        return jsonify({'message': 'PID parameters updated'})
+
+@app.route('/api/adaptive_calibration/reset', methods=['POST'])
+def reset_calibration():
+    adaptive_calibrator.reset()
+    warning(
+        "Calibration Reset",
+        "Adaptive calibration model and PID controller reset",
+        metadata={}
+    )
+    return jsonify({'message': 'Calibration reset'})
+
+@app.route('/api/adaptive_calibration/model', methods=['GET'])
+def get_calibration_model():
+    model = adaptive_calibrator.get_model_info()
+    return jsonify(model)
+
+@app.route('/api/network/status', methods=['GET'])
+def get_network_status():
+    status = network_monitor.get_status()
+    return jsonify(status)
+
+@app.route('/api/network/force_check', methods=['POST'])
+def force_network_check():
+    result = network_monitor.force_check()
+    return jsonify({
+        'is_connected': result,
+        'message': 'Network check completed'
+    })
+
+@app.route('/api/network/stats', methods=['GET'])
+def get_network_stats():
+    stats = network_monitor.get_stats()
+    return jsonify(stats)
+
+@app.route('/api/notifications', methods=['GET'])
+def get_notifications():
+    notification_type = request.args.get('type')
+    unread_only = request.args.get('unread_only', 'false').lower() == 'true'
+    limit = int(request.args.get('limit', 100))
+    
+    if notification_type:
+        try:
+            from services.notification_system import NotificationType
+            nt = NotificationType(notification_type.lower())
+        except ValueError:
+            nt = None
+    else:
+        nt = None
+    
+    notifications = notification_manager.get_notifications(
+        notification_type=nt,
+        unread_only=unread_only,
+        limit=limit
+    )
+    
+    return jsonify({
+        'notifications': [
+            {
+                'notification_id': n.notification_id,
+                'type': n.type.value,
+                'title': n.title,
+                'message': n.message,
+                'timestamp': n.timestamp.isoformat(),
+                'read': n.read,
+                'acknowledged': n.acknowledged,
+                'metadata': n.metadata,
+                'retry_count': n.retry_count
+            }
+            for n in notifications
+        ]
+    })
+
+@app.route('/api/notifications/<notification_id>/read', methods=['POST'])
+def mark_notification_read(notification_id):
+    result = notification_manager.mark_as_read(notification_id)
+    if result:
+        return jsonify({'message': 'Notification marked as read'})
+    return jsonify({'error': 'Notification not found'}), 404
+
+@app.route('/api/notifications/<notification_id>/acknowledge', methods=['POST'])
+def acknowledge_notification(notification_id):
+    result = notification_manager.mark_as_acknowledged(notification_id)
+    if result:
+        return jsonify({'message': 'Notification acknowledged'})
+    return jsonify({'error': 'Notification not found'}), 404
+
+@app.route('/api/notifications/status', methods=['GET'])
+def get_notification_status():
+    status = notification_manager.get_status()
+    return jsonify(status)
+
+@app.route('/api/test/retry', methods=['POST'])
+def test_retry():
+    from services.notification_system import NotificationManager, retry_with_notification
+    import random
+    
+    call_count = [0]
+    
+    @retry_with_notification(
+        max_attempts=3,
+        initial_delay=1.0,
+        backoff_multiplier=2.0,
+        notification_manager=notification_manager,
+        operation_name='Test Operation'
+    )
+    def flaky_operation():
+        call_count[0] += 1
+        if call_count[0] < 3:
+            raise Exception(f"Simulated error (attempt {call_count[0]})")
+        return f"Success after {call_count[0]} attempts"
+    
+    try:
+        result = flaky_operation()
+        return jsonify({
+            'success': True,
+            'result': result,
+            'call_count': call_count[0]
+        })
+    except Exception as e:
+        return jsonify({
+            'success': False,
+            'error': str(e),
+            'call_count': call_count[0]
+        })
+
+@app.route('/api/test/notification', methods=['POST'])
+def test_notification():
+    data = request.json or {}
+    notification_type = data.get('type', 'info')
+    title = data.get('title', 'Test Notification')
+    message = data.get('message', 'This is a test notification')
+    
+    type_map = {
+        'info': NotificationType.INFO,
+        'success': NotificationType.SUCCESS,
+        'warning': NotificationType.WARNING,
+        'error': NotificationType.ERROR,
+        'critical': NotificationType.CRITICAL
+    }
+    
+    nt = type_map.get(notification_type.lower(), NotificationType.INFO)
+    
+    notification = notification_manager.notify(
+        notification_type=nt,
+        title=title,
+        message=message
+    )
+    
+    return jsonify({
+        'success': True,
+        'notification_id': notification.notification_id,
+        'type': notification.type.value
+    })
+
+@app.after_request
+def after_request(response):
+    return response
+
+@app.errorhandler(Exception)
+def handle_exception(e):
+    error(
+        "Unhandled Exception",
+        f"Unhandled exception in API: {str(e)}",
+        metadata={'error': str(e), 'endpoint': request.endpoint}
+    )
+    return jsonify({'error': 'Internal server error', 'message': str(e)}), 500
+
 if __name__ == '__main__':
     observation_logger.init_database()
     
-    for d in ['images', 'processed_images', 'checkpoints', 'temp_frames']:
+    for d in ['images', 'processed_images', 'checkpoints', 'temp_frames', 'notifications']:
         if not os.path.exists(d):
             os.makedirs(d)
     
-    print("="*60)
+    info(
+        "Server Starting",
+        "High Precision Astropy Telescope Control Server is starting...",
+        metadata={}
+    )
+    
+    print("="*70)
     print("  High Precision Astropy Telescope Control Server")
-    print("="*60)
+    print("="*70)
     print(f"  Observatory: {OBSERVATORY_CONFIG['latitude']}°N, {OBSERVATORY_CONFIG['longitude']}°E")
     print(f"  Features Enabled:")
     print(f"    - High Precision Coordinate Calculation")
@@ -648,7 +1053,27 @@ if __name__ == '__main__':
     print(f"    - Advanced Exposure (Breakpoint Resume)")
     print(f"    - System Health Monitoring")
     print(f"    - Error Recovery & Circuit Breakers")
+    print(f"    - Adaptive Calibration with PID Controller <-- NEW")
+    print(f"    - Network Resilience with Auto-Resume <-- NEW")
+    print(f"    - Automatic Retry (3 attempts) <-- NEW")
+    print(f"    - User Notification System <-- NEW")
     print(f"  Server: http://localhost:5000")
-    print("="*60)
+    print("="*70)
+    print("  New API Endpoints:")
+    print("    GET/POST  /api/adaptive_calibration/*    - Adaptive calibration control")
+    print("    GET       /api/network/*                 - Network status & control")
+    print("    GET/POST  /api/notifications/*           - Notification system")
+    print("    POST      /api/test/retry                - Test retry mechanism")
+    print("    POST      /api/test/notification         - Test notification system")
+    print("="*70)
     
-    app.run(debug=True, host='0.0.0.0', port=5000, threaded=True)
+    try:
+        app.run(debug=True, host='0.0.0.0', port=5000, threaded=True)
+    finally:
+        critical(
+            "Server Stopped",
+            "Telescope control server has stopped",
+            metadata={}
+        )
+        system_monitor.stop()
+        network_monitor.stop()

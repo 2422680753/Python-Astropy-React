@@ -11,6 +11,19 @@ from .error_recovery import (
     CircuitBreaker, CircuitBreakerConfig, RetryConfig, with_retry,
     CircuitBreakerOpenException
 )
+from .adaptive_calibration import (
+    AdaptiveCalibrator, PIDController, PIDConfig, CalibrationState,
+    CalibrationModel, ErrorSample
+)
+from .network_resilience import (
+    NetworkMonitor, NetworkState, NetworkResilientOperation,
+    OperationState, ResilientExposureManager, OperationCheckpoint
+)
+from .notification_system import (
+    NotificationManager, Notification, NotificationType, NotificationChannel,
+    RetryPolicy, RetryWithNotification, retry_with_notification,
+    get_notification_manager, info, success, warning, error, critical
+)
 
 __all__ = [
     'TelescopeSimulator',
@@ -33,4 +46,29 @@ __all__ = [
     'RetryConfig',
     'with_retry',
     'CircuitBreakerOpenException',
+    'AdaptiveCalibrator',
+    'PIDController',
+    'PIDConfig',
+    'CalibrationState',
+    'CalibrationModel',
+    'ErrorSample',
+    'NetworkMonitor',
+    'NetworkState',
+    'NetworkResilientOperation',
+    'OperationState',
+    'ResilientExposureManager',
+    'OperationCheckpoint',
+    'NotificationManager',
+    'Notification',
+    'NotificationType',
+    'NotificationChannel',
+    'RetryPolicy',
+    'RetryWithNotification',
+    'retry_with_notification',
+    'get_notification_manager',
+    'info',
+    'success',
+    'warning',
+    'error',
+    'critical',
 ]
