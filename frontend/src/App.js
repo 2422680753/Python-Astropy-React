@@ -13,6 +13,7 @@ import {
   ListItemText,
   useTheme,
   useMediaQuery,
+  Chip,
 } from '@mui/material';
 import {
   Menu as MenuIcon,
@@ -22,6 +23,9 @@ import {
   Camera as CameraIcon,
   Image as ImageIcon,
   History as HistoryIcon,
+  Timeline as TimelineIcon,
+  Settings as SettingsIcon,
+  Notifications as NotificationsIcon,
 } from '@mui/icons-material';
 import { telescopeApi } from './services/api';
 import ControlPanel from './components/ControlPanel';
@@ -29,6 +33,8 @@ import TargetSelector from './components/TargetSelector';
 import CameraSettings from './components/CameraSettings';
 import ImageViewer from './components/ImageViewer';
 import ObservationLog from './components/ObservationLog';
+import SystemMonitor from './components/SystemMonitor';
+import AdvancedExposure from './components/AdvancedExposure';
 
 const drawerWidth = 240;
 
@@ -57,8 +63,10 @@ function App() {
     { text: 'Control Panel', icon: <SatelliteIcon />, path: '/' },
     { text: 'Target Selection', icon: <SearchIcon />, path: '/targets' },
     { text: 'Camera Settings', icon: <CameraIcon />, path: '/camera' },
+    { text: 'Advanced Exposure', icon: <SettingsIcon />, path: '/advanced-exposure' },
     { text: 'Image Viewer', icon: <ImageIcon />, path: '/images' },
     { text: 'Observation Log', icon: <HistoryIcon />, path: '/log' },
+    { text: 'System Monitor', icon: <TimelineIcon />, path: '/monitor' },
   ];
 
   const drawer = (
@@ -188,8 +196,13 @@ function App() {
             path="/camera"
             element={<CameraSettings telescopeStatus={telescopeStatus} />}
           />
+          <Route
+            path="/advanced-exposure"
+            element={<AdvancedExposure />}
+          />
           <Route path="/images" element={<ImageViewer />} />
           <Route path="/log" element={<ObservationLog />} />
+          <Route path="/monitor" element={<SystemMonitor />} />
         </Routes>
       </Box>
     </Box>
